@@ -92,6 +92,24 @@ Set custom verification endpoints.
 \fB--custom-verifiers-only\fR
 Only use custom verification endpoints.
 .TP
+\fB--verifier-rate-limit\fR
+Enable per-target rate limiting, quota management and Retry-After-aware backoff/retry for verification requests.
+.TP
+\fB--verifier-rate-limit-qps=10\fR
+Default sustained verification request rate per target (requests/second, by API host). 0 disables proactive pacing; server-indicated Retry-After/quota waits are always honored.
+.TP
+\fB--verifier-rate-burst=0\fR
+Token-bucket burst per target. 0 uses ceil of the QPS.
+.TP
+\fB--verifier-rate-retry-max=12\fR
+Maximum HTTP attempts per verification request when a target is rate-limited or unstable.
+.TP
+\fB--verifier-requeue-max=5\fR
+Maximum engine-level requeues of one verification unit after a terminal rate-limit error.
+.TP
+\fB--verifier-target-rate=VERIFIER-TARGET-RATE\fR
+Per-target rate/quota override keyed by API host (authority or hostname). Value is a rate (e.g. 5/s) or a comma-separated spec (e.g. api.example.com=qps=2,burst=2,quota=100,window=1h). May be repeated.
+.TP
 \fB--detector-timeout=DETECTOR-TIMEOUT\fR
 Maximum time to spend scanning chunks per detector (e.g., 30s).
 .TP
