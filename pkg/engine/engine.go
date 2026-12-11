@@ -35,6 +35,7 @@ import (
 	"github.com/trufflesecurity/trufflehog/v3/pkg/pb/detectorspb"
 	"github.com/trufflesecurity/trufflehog/v3/pkg/pb/source_metadatapb"
 	"github.com/trufflesecurity/trufflehog/v3/pkg/pb/sourcespb"
+	"github.com/trufflesecurity/trufflehog/v3/pkg/ratelimit"
 	"github.com/trufflesecurity/trufflehog/v3/pkg/sources"
 	"github.com/trufflesecurity/trufflehog/v3/pkg/verificationcache"
 )
@@ -177,6 +178,17 @@ type Config struct {
 	VerificationResultCache  verificationcache.ResultCache
 	VerificationCacheMetrics verificationcache.MetricsReporter
 
+	// VerifierRateLimiter optionally provides per-verification-target rate
+	// limiting, quota management and Retry-After-aware retry. Detector HTTP
+	// traffic built through pkg/common clients is dispatched through the
+	// process-wide manager installed via common.SetRateLimitManager; when this
+	// field is nil NewEngine adopts that process-wide manager for the
+	// engine-level requeue path.
+	VerifierRateLimiter *ratelimit.Manager
+	// VerifierRequeueMaxAttempts bounds how many times a verification unit is
+	// requeued after a terminal rate-limit error. Zero defaults to 5.
+	VerifierRequeueMaxAttempts int
+
 	// MaxDecodeDepth is the maximum number of iterative decoding passes per chunk.
 	// When a decoder transforms data, all decoders are re-run on the output up to this limit.
 	// 1 = single pass (no chaining), 2+ = chained (e.g., base64 inside UTF-16).
@@ -246,6 +258,13 @@ type Engine struct {
 	// verify determines whether the scanner will attempt to verify candidate secrets.
 	verify bool
 
+	// rateLimiter backs the engine-level verification requeue path. It is also
+	// the manager the common HTTP transport hook dispatches to when installed
+	// process-wide by the CLI.
+	rateLimiter *ratelimit.Manager
+	// verifierRequeueMaxAttempts caps engine-level requeues.
+	verifierRequeueMaxAttempts int
+
 	// Note: bad hack only used for testing.
 	verificationOverlapTracker *atomic.Int32
 
@@ -269,6 +288,11 @@ type Engine struct {
 func NewEngine(ctx context.Context, cfg *Config) (*Engine, error) {
 	verificationCache := verificationcache.New(cfg.VerificationResultCache, cfg.VerificationCacheMetrics)
 
+	rateLimiter := cfg.VerifierRateLimiter
+	if rateLimiter == nil {
+		rateLimiter = common.RateLimitManager()
+	}
+
 	engine := &Engine{
 		concurrency:                         cfg.Concurrency,
 		decoders:                            cfg.Decoders,
@@ -290,6 +314,8 @@ func NewEngine(ctx context.Context, cfg *Config) (*Engine, error) {
 		verificationOverlapWorkerMultiplier: cfg.VerificationOverlapWorkerMultiplier,
 		maxDecodeDepth:                      cfg.MaxDecodeDepth,
 		dedupeCacheSize:                     cfg.DedupeCacheSize,
+		rateLimiter:                         rateLimiter,
+		verifierRequeueMaxAttempts:          cfg.VerifierRequeueMaxAttempts,
 	}
 	if engine.sourceManager == nil {
 		return nil, fmt.Errorf("source manager is required")
@@ -1279,12 +1305,13 @@ func (e *Engine) detectChunk(ctx context.Context, data detectableChunk) {
 					detectorWorkersOverTimeout.WithLabelValues(detectorNameStr).Dec()
 				}
 			}()
-			results, err = e.verificationCache.FromData(
+			results, err = e.verifyWithRequeue(
 				ctx,
 				data.detector.Detector,
 				data.verify,
 				data.chunk.SecretID != 0,
-				matchBytes)
+				matchBytes,
+				detectorNameStr)
 			matchElapsed = time.Since(matchStart)
 			return results, matchElapsed, err
 		}()

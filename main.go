@@ -83,13 +83,39 @@ var (
 	failOnScanErrors     = cli.Flag("fail-on-scan-errors", "Exit with code 1 if any error occurs during the scan (e.g. a commit or file could not be read).").Bool()
 	verifiers            = cli.Flag("verifier", "Set custom verification endpoints.").StringMap()
 	customVerifiersOnly  = cli.Flag("custom-verifiers-only", "Only use custom verification endpoints.").Bool()
-	detectorTimeout      = cli.Flag("detector-timeout", "Maximum time to spend scanning chunks per detector (e.g., 30s).").Duration()
-	archiveMaxSize       = cli.Flag("archive-max-size", "Maximum size of archive to scan. (Byte units eg. 512B, 2KB, 4MB)").Bytes()
-	archiveMaxDepth      = cli.Flag("archive-max-depth", "Maximum depth of archive to scan.").Int()
-	archiveTimeout       = cli.Flag("archive-timeout", "Maximum time to spend extracting an archive.").Duration()
-	includeDetectors     = cli.Flag("include-detectors", "Comma separated list of detector types to include. Protobuf name or IDs may be used, as well as ranges.").Default("all").String()
-	excludeDetectors     = cli.Flag("exclude-detectors", "Comma separated list of detector types to exclude. Protobuf name or IDs may be used, as well as ranges. IDs defined here take precedence over the include list.").String()
-	jobReportFile        = cli.Flag("output-report", "Write a scan report to the provided path.").Hidden().OpenFile(os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
+
+	// Per-target verification rate limiting and quota management. The layer is
+	// transport-level and therefore applies to every existing detector without
+	// detector changes: detector HTTP clients built through pkg/common dispatch
+	// through the installed ratelimit.Manager.
+	verifierRateLimitEnabled = cli.Flag("verifier-rate-limit",
+		"Enable per-target rate limiting, quota management and Retry-After-aware backoff/retry for verification requests.").
+		Default("true").Bool()
+	verifierRateLimitQPS = cli.Flag("verifier-rate-limit-qps",
+		"Default sustained verification request rate per target (requests/second, by API host). 0 disables proactive pacing; server-indicated Retry-After/quota waits are always honored.").
+		Default("10").Float64()
+	verifierRateBurst = cli.Flag("verifier-rate-burst",
+		"Token-bucket burst per target. 0 uses ceil of the QPS.").Default("0").Int()
+	verifierRateRetryMax = cli.Flag("verifier-rate-retry-max",
+		"Maximum HTTP attempts per verification request when a target is rate-limited or unstable.").Default("12").Int()
+	verifierRateMaxInflight = cli.Flag("verifier-rate-max-inflight",
+		"Maximum concurrent verification HTTP attempts across all targets. Waiting requests are scheduled fairly by target.").Default("256").Int()
+	verifierRateMaxPending = cli.Flag("verifier-rate-max-pending",
+		"Maximum verification requests waiting for an HTTP attempt slot across all targets. Bounds queued memory.").Default("65536").Int()
+	verifierRateMaxTargets = cli.Flag("verifier-rate-max-targets",
+		"Maximum per-target limiter states retained in memory. Least-recently-used targets are evicted.").Default("4096").Int()
+	verifierRequeueMax = cli.Flag("verifier-requeue-max",
+		"Maximum engine-level requeues of one verification unit after a terminal rate-limit error.").Default("5").Int()
+	verifierTargetRates = cli.Flag("verifier-target-rate",
+		"Per-target rate/quota override keyed by API host (authority or hostname). Value is a rate (e.g. 5/s) or a comma-separated spec (e.g. api.example.com=qps=2,burst=2,quota=100,window=1h). May be repeated.").
+		StringMap()
+	detectorTimeout  = cli.Flag("detector-timeout", "Maximum time to spend scanning chunks per detector (e.g., 30s).").Duration()
+	archiveMaxSize   = cli.Flag("archive-max-size", "Maximum size of archive to scan. (Byte units eg. 512B, 2KB, 4MB)").Bytes()
+	archiveMaxDepth  = cli.Flag("archive-max-depth", "Maximum depth of archive to scan.").Int()
+	archiveTimeout   = cli.Flag("archive-timeout", "Maximum time to spend extracting an archive.").Duration()
+	includeDetectors = cli.Flag("include-detectors", "Comma separated list of detector types to include. Protobuf name or IDs may be used, as well as ranges.").Default("all").String()
+	excludeDetectors = cli.Flag("exclude-detectors", "Comma separated list of detector types to exclude. Protobuf name or IDs may be used, as well as ranges. IDs defined here take precedence over the include list.").String()
+	jobReportFile    = cli.Flag("output-report", "Write a scan report to the provided path.").Hidden().OpenFile(os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
 
 	noVerificationCache = cli.Flag("no-verification-cache", "Disable verification caching").Bool()
 
@@ -663,6 +689,11 @@ func run(state overseer.State, logSync func() error) {
 
 	verificationCacheMetrics := verificationcache.InMemoryMetrics{}
 
+	verifierRateManager, err := configureVerifierRateLimiter(logger)
+	if err != nil {
+		logFatal(err, "failed to configure verifier rate limiting")
+	}
+
 	engConf := engine.Config{
 		Concurrency:       *concurrency,
 		ConfiguredSources: conf.Sources,
@@ -670,23 +701,25 @@ func run(state overseer.State, logSync func() error) {
 		// default detectors, which can be further filtered by the
 		// user. The filters are applied by the engine and are only
 		// subtractive.
-		Detectors:                append(defaults.DefaultDetectors(), conf.Detectors...),
-		Verify:                   !*noVerification,
-		IncludeDetectors:         *includeDetectors,
-		ExcludeDetectors:         *excludeDetectors,
-		CustomVerifiersOnly:      *customVerifiersOnly,
-		VerifierEndpoints:        *verifiers,
-		Dispatcher:               engine.NewPrinterDispatcher(printer),
-		FilterUnverified:         *filterUnverified,
-		FilterEntropy:            *filterEntropy,
-		NoIgnoreTag:              *noIgnoreTag,
-		VerificationOverlap:      *allowVerificationOverlap,
-		Results:                  parsedResults,
-		PrintAvgDetectorTime:     *printAvgDetectorTime,
-		ShouldScanEntireChunk:    *scanEntireChunk,
-		MaxDecodeDepth:           *maxDecodeDepth,
-		VerificationCacheMetrics: &verificationCacheMetrics,
-		DedupeCacheSize:          *dedupeCacheSize,
+		Detectors:                  append(defaults.DefaultDetectors(), conf.Detectors...),
+		Verify:                     !*noVerification,
+		IncludeDetectors:           *includeDetectors,
+		ExcludeDetectors:           *excludeDetectors,
+		CustomVerifiersOnly:        *customVerifiersOnly,
+		VerifierEndpoints:          *verifiers,
+		Dispatcher:                 engine.NewPrinterDispatcher(printer),
+		FilterUnverified:           *filterUnverified,
+		FilterEntropy:              *filterEntropy,
+		NoIgnoreTag:                *noIgnoreTag,
+		VerificationOverlap:        *allowVerificationOverlap,
+		Results:                    parsedResults,
+		PrintAvgDetectorTime:       *printAvgDetectorTime,
+		ShouldScanEntireChunk:      *scanEntireChunk,
+		MaxDecodeDepth:             *maxDecodeDepth,
+		VerificationCacheMetrics:   &verificationCacheMetrics,
+		DedupeCacheSize:            *dedupeCacheSize,
+		VerifierRateLimiter:        verifierRateManager,
+		VerifierRequeueMaxAttempts: *verifierRequeueMax,
 	}
 
 	if !*noVerificationCache {

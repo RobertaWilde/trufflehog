@@ -187,4 +187,13 @@ var (
 	},
 		[]string{"detector_name", "verified", "success"},
 	)
+
+	verificationRequeueTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: common.MetricsNamespace,
+		Subsystem: common.MetricsSubsystem,
+		Name:      "verification_requeue_total",
+		Help:      "Total number of verification units requeued after a rate-limit or quota error.",
+	},
+		[]string{"detector_name"},
+	)
 )

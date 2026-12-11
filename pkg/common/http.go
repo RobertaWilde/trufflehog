@@ -195,7 +195,8 @@ func WithRetryWaitMax(wait time.Duration) ClientOption {
 func PinnedRetryableHttpClient() *http.Client {
 	httpClient := retryablehttp.NewClient()
 	httpClient.Logger = nil
-	httpClient.HTTPClient.Transport = NewInstrumentedTransport(NewCustomTransport(&http.Transport{
+	httpClient.CheckRetry = managedRetryPolicy
+	httpClient.HTTPClient.Transport = withRateLimitDispatch(NewInstrumentedTransport(NewCustomTransport(&http.Transport{
 		TLSClientConfig: &tls.Config{
 			RootCAs: PinnedCertPool(),
 		},
@@ -209,7 +210,7 @@ func PinnedRetryableHttpClient() *http.Client {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-	}))
+	})))
 	return httpClient.StandardClient()
 }
 
@@ -217,7 +218,8 @@ func RetryableHTTPClient(opts ...ClientOption) *http.Client {
 	httpClient := retryablehttp.NewClient()
 	httpClient.RetryMax = 3
 	httpClient.Logger = nil
-	httpClient.HTTPClient.Transport = NewInstrumentedTransport(NewCustomTransport(nil))
+	httpClient.CheckRetry = managedRetryPolicy
+	httpClient.HTTPClient.Transport = withRateLimitDispatch(NewInstrumentedTransport(NewCustomTransport(nil)))
 
 	for _, opt := range opts {
 		opt(httpClient)
@@ -230,8 +232,9 @@ func RetryableHTTPClientTimeout(timeOutSeconds int64, opts ...ClientOption) *htt
 	httpClient := retryablehttp.NewClient()
 	httpClient.RetryMax = 3
 	httpClient.Logger = nil
+	httpClient.CheckRetry = managedRetryPolicy
 	httpClient.HTTPClient.Timeout = time.Duration(timeOutSeconds) * time.Second
-	httpClient.HTTPClient.Transport = NewInstrumentedTransport(NewCustomTransport(nil))
+	httpClient.HTTPClient.Transport = withRateLimitDispatch(NewInstrumentedTransport(NewCustomTransport(nil)))
 
 	for _, opt := range opts {
 		opt(httpClient)
@@ -259,7 +262,7 @@ var saneTransport = &http.Transport{
 func SaneHttpClient() *http.Client {
 	httpClient := &http.Client{}
 	httpClient.Timeout = DefaultResponseTimeout
-	httpClient.Transport = NewInstrumentedTransport(NewCustomTransport(saneTransport))
+	httpClient.Transport = withRateLimitDispatch(NewInstrumentedTransport(NewCustomTransport(saneTransport)))
 	return httpClient
 }
 
@@ -267,6 +270,6 @@ func SaneHttpClient() *http.Client {
 func SaneHttpClientTimeOut(timeout time.Duration) *http.Client {
 	httpClient := &http.Client{}
 	httpClient.Timeout = timeout
-	httpClient.Transport = NewInstrumentedTransport(NewCustomTransport(nil))
+	httpClient.Transport = withRateLimitDispatch(NewInstrumentedTransport(NewCustomTransport(nil)))
 	return httpClient
 }
