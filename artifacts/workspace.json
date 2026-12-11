@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid76705",
+  "B": "/home/dev/feedback/uid76705",
+  "sha": "6c5e59bfad085664685d169975071ea596e21f28",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "trufflesecurity",
+    "repo": "trufflehog",
+    "sha": "6c5e59bfad085664685d169975071ea596e21f28"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "trufflehog",
+    "cloneUrl": "https://github.com/RobertaWilde/trufflehog.git"
+  },
+  "at": "2026-12-11T01:56:38.234Z"
+}
